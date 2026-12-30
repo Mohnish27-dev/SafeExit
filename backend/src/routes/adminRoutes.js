@@ -16,6 +16,7 @@ const {
   removeStaff,
   updateStaff,
   updateStudent,
+  deleteStudent,
   getProfileWindow,
   reopenProfileWindow,
   closeProfileWindow,
@@ -45,6 +46,7 @@ router.get('/students/counts', protect, authorizeRoles('Admin', 'Guard'), getStu
 // students update their own details (utils/profileWindow.js); the admin can only reopen
 // or close that window for everyone at once.
 router.patch('/students/:id', protect, authorizeRoles('Admin'), updateStudent);
+router.delete('/students/:id', protect, authorizeRoles('Admin'), deleteStudent);
 router.get('/profile-window', protect, authorizeRoles('Admin'), getProfileWindow);
 router.post('/profile-window/reopen', protect, authorizeRoles('Admin'), reopenProfileWindow);
 router.post('/profile-window/close', protect, authorizeRoles('Admin'), closeProfileWindow);

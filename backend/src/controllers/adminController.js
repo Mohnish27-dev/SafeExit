@@ -1,7 +1,9 @@
 const { Op } = require('sequelize');
 const {
   sequelize, User, UserPhoto, UserSignature, WebauthnCredential, OutingRequest, LeaveApplication, SOSAlert,
+  ScanLog, DelayNotice, EmailOtp,
 } = require('../models');
+const sseHub = require('../utils/sseHub');
 const { ACTIVE_PASS_STATUSES } = require('../config/passStatuses');
 const { getOverdueStudentIds, getAwayStudentIds } = require('../utils/overdue');
 const { readPageParams, sendPage } = require('../utils/pagination');
@@ -846,6 +848,59 @@ const updateStudent = async (req, res) => {
   }
 };
 
+// DELETE /api/admin/students/:id — private (Admin)
+//
+// Erases the student and everything they own, so they can register again from scratch with
+// the same email and roll number. Deliberately unconditional: it is the way out when a
+// student's records are inconsistent, so being outside, on leave or overdue never blocks it.
+const deleteStudent = async (req, res) => {
+  try {
+    const student = await sequelize.transaction(async (tx) => {
+      // The lock makes a gate scan or a new application for this student wait; once this
+      // commits, theirs matches no student and is refused instead of leaving orphan rows.
+      const row = await User.findOne({
+        where: { id: req.params.id, role: 'Student' },
+        attributes: ['id', 'name', 'studentId', 'email'],
+        lock: tx.LOCK.UPDATE,
+        transaction: tx,
+      });
+      if (!row) return null;
+
+      // History references the student with ON DELETE RESTRICT, so it goes first. Scan logs
+      // go before the passes: deleting a pass sets the log's outing_id/leave_id to NULL,
+      // which scan_logs_pass_type_matches refuses.
+      const owned = { where: { studentId: row.id }, transaction: tx };
+      await ScanLog.destroy(owned);
+      await DelayNotice.destroy(owned);
+      await SOSAlert.destroy(owned);
+      await OutingRequest.destroy(owned);
+      await LeaveApplication.destroy(owned);
+      // Not a foreign key. A code sent for the old account must not outlive it.
+      if (row.email) {
+        await EmailOtp.destroy({ where: { email: row.email.toLowerCase() }, transaction: tx });
+      }
+      // Photo, signature, close contacts, passkeys and push subscriptions cascade.
+      await row.destroy({ transaction: tx });
+      return row;
+    });
+
+    if (!student) {
+      return res.status(404).json({ message: 'Student not found.' });
+    }
+
+    // Nothing in the database remembers the account now, so the server log is the only trace.
+    console.log(`[admin] student account ${student.studentId || student.id} deleted by admin ${req.user._id}`);
+
+    // After the commit, so staff dashboards re-read counts and rosters without the student.
+    sseHub.broadcast('outing:changed', { reason: 'student-deleted', student: String(student.id) });
+    sseHub.broadcast('leave:changed', { reason: 'student-deleted', student: String(student.id) });
+
+    res.json({ message: `${student.name}'s account was deleted. They can now register again.` });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 // GET /api/admin/profile-window — private (Admin)
 //
 // The annual profile-update window, for the People screen: when it opened, whether that was
@@ -931,6 +986,7 @@ module.exports = {
   removeStaff,
   updateStaff,
   updateStudent,
+  deleteStudent,
   getProfileWindow,
   reopenProfileWindow,
   closeProfileWindow,

@@ -149,6 +149,11 @@ export default function PeopleView() {
   const [editStudentSaving, setEditStudentSaving] = useState(false);
   const [editStudentError, setEditStudentError] = useState("");
 
+  // --- Delete student modal ---
+  const [deleteTarget, setDeleteTarget] = useState(null); // the student, or null
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+
   // --- Photo & signature ---
   // Users cannot change either once set (a student swapping in a friend's face is how
   // outings were taken in someone else's name). The admin's only lever is a reset, which
@@ -265,6 +270,23 @@ export default function PeopleView() {
       setEditStudentError(err.message || "Failed to update student.");
     } finally {
       setEditStudentSaving(false);
+    }
+  };
+
+  const confirmDeleteStudent = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    setDeleteError("");
+    try {
+      const res = await apiFetch(`/admin/students/${deleteTarget._id}`, { method: "DELETE" });
+      setDeleteTarget(null);
+      setSuccessMsg(res.message || `${deleteTarget.name}'s account was deleted.`);
+      setTimeout(() => setSuccessMsg(""), 5000);
+      await Promise.all([load(), loadProfileWindow()]);
+    } catch (err) {
+      setDeleteError(err.message || "Could not delete the account.");
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -837,6 +859,15 @@ export default function PeopleView() {
                   >
                     <Camera className="h-3.5 w-3.5" /> Photo &amp; Sign
                   </button>
+                  <button
+                    onClick={() => { setDeleteTarget(p); setDeleteError(""); }}
+                    disabled={busy}
+                    aria-label={`Delete ${p.name}'s account`}
+                    title="Delete account"
+                    className="inline-flex shrink-0 items-center justify-center rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-600 transition hover:bg-rose-100 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               )}
 
@@ -1390,6 +1421,77 @@ export default function PeopleView() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete student confirmation */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm">
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="delete-student-title"
+            aria-describedby="delete-student-desc"
+            onKeyDown={(e) => { if (e.key === "Escape" && !deleting) setDeleteTarget(null); }}
+            className="max-h-[calc(100vh-2rem)] w-full max-w-sm overflow-y-auto rounded-3xl bg-white p-5 shadow-2xl sm:p-6"
+          >
+            <div className="flex items-center justify-between">
+              <h3 id="delete-student-title" className="flex items-center gap-2 text-lg font-bold text-slate-900">
+                <Trash2 className="h-5 w-5 text-rose-600" /> Delete student account?
+              </h3>
+              <button
+                onClick={() => setDeleteTarget(null)}
+                disabled={deleting}
+                aria-label="Close"
+                className="rounded-full p-1.5 text-slate-400 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mt-4 flex items-center gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-3">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500 to-cyan-400 font-bold text-white">
+                {getInitials(deleteTarget.name)}
+              </div>
+              <div className="min-w-0">
+                <p className="truncate font-bold text-slate-900">{deleteTarget.name}</p>
+                <p className="truncate text-xs text-slate-500">
+                  {[deleteTarget.studentId, isDayScholar(deleteTarget) ? "Day scholar" : deleteTarget.hostelName].filter(Boolean).join(" · ")}
+                </p>
+              </div>
+            </div>
+
+            <div id="delete-student-desc" className="mt-4 space-y-2 text-sm text-slate-600">
+              <p>
+                This permanently deletes their profile, photo and signature, along with all their outings, leaves, gate logs and SOS alerts. <span className="font-semibold text-rose-700">It cannot be undone.</span>
+              </p>
+              <p>They can register again with the same email and roll number, and will start as inside campus.</p>
+            </div>
+
+            {deleteError && (
+              <p role="alert" className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-700">{deleteError}</p>
+            )}
+
+            <div className="mt-5 flex gap-2">
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setDeleteTarget(null)}
+                disabled={deleting}
+                className="flex-1 rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-bold text-slate-600 transition hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteStudent}
+                disabled={deleting}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2.5 text-sm font-bold text-white shadow transition hover:bg-rose-700 disabled:opacity-60 cursor-pointer"
+              >
+                {deleting ? <><Loader2 className="h-4 w-4 animate-spin" /> Deleting…</> : "Delete account"}
+              </button>
+            </div>
           </div>
         </div>
       )}
