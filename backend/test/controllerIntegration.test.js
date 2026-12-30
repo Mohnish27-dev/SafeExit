@@ -4,8 +4,13 @@ const crypto = require('node:crypto');
 
 require('dotenv').config();
 
-const { sequelize, User, OutingRequest, LeaveApplication, ScanLog, UserSignature } = require('../src/models');
+const {
+  sequelize, User, OutingRequest, LeaveApplication, ScanLog, UserSignature,
+  UserPhoto, CloseContact, WebauthnCredential, PushSubscription, EmailOtp, SOSAlert, DelayNotice,
+} = require('../src/models');
 const scanController = require('../src/controllers/scanController');
+const { deleteStudent } = require('../src/controllers/adminController');
+const adminRoutes = require('../src/routes/adminRoutes');
 const { passScope, mergeWhere } = require('../src/utils/hostelScope');
 const { ACTIVE_PASS_STATUSES } = require('../src/config/passStatuses');
 
@@ -481,6 +486,117 @@ maybe('the hostel wardens and the chief warden all see a pending leave, and only
   assert.equal(pass.status, 'Rejected');
 });
 
+
+// ---------------------------------------------------------------------------
+// Admin deletes a student
+//
+// Whatever state they are in, and the student can then register again with the same email
+// and roll number. History references the student with ON DELETE RESTRICT, so only the real
+// database can prove the delete order works.
+// ---------------------------------------------------------------------------
+
+const HOUR = 3600_000;
+
+const remove = async (id) => {
+  const res = recorder();
+  res.statusCode = 200;
+  await deleteStudent({ params: { id }, user: { _id: 'itest-admin' } }, res);
+  return res;
+};
+
+const makeStudentFixture = (attrs) => makeUser({ hostelName: 'Kautilya', gender: 'Male', ...attrs });
+
+const makePastLeave = (studentId, status) => LeaveApplication.create({
+  studentId, status, destination: 'Home', reason: 'SDEL fixture',
+  leaveDate: new Date(Date.now() - 48 * HOUR), returnDate: new Date(Date.now() - 24 * HOUR),
+});
+
+const makePastOuting = (studentId, status) => makeOuting({
+  studentId, status, outTime: new Date(Date.now() - 30 * HOUR), inTime: new Date(Date.now() - 26 * HOUR),
+});
+
+test('the delete route exists and is guarded', () => {
+  const layer = adminRoutes.stack.find((l) => l.route?.path === '/students/:id' && l.route.methods.delete);
+  assert.ok(layer);
+  // protect, authorizeRoles('Admin'), handler
+  assert.equal(layer.route.stack.length, 3);
+
+  const authorize = layer.route.stack[1].handle;
+  for (const role of ['Student', 'Guard', 'Caretaker', 'Warden', 'ChiefWarden']) {
+    const res = recorder();
+    let passed = false;
+    authorize({ user: { role } }, res, () => { passed = true; });
+    assert.equal(passed, false, role);
+    assert.equal(res.statusCode, 403, role);
+  }
+});
+
+maybe('a student stuck "on leave" is erased with all their records and can register again', async () => {
+  const identity = {
+    name: 'SDEL One', loginId: 'sdel-1', studentId: 'SDEL-1', email: 'sdel1@nitp.ac.in',
+  };
+  const student = await makeStudentFixture(identity);
+  const guard = await makeStudentFixture({ name: 'SDEL Guard', role: 'Guard', studentId: 'SDEL-G', hostelName: null });
+  const other = await makeStudentFixture({ name: 'SDEL Two', loginId: 'sdel-2', studentId: 'SDEL-2' });
+
+  // The reported state: the gate has them Inside, but the leave was never closed.
+  const leave = await makePastLeave(student.id, 'Out');
+  const outing = await makePastOuting(student.id, 'Returned');
+  await ScanLog.create({ studentId: student.id, guardId: guard.id, direction: 'OUT', leaveId: leave.id, passType: 'Leave' });
+  await ScanLog.create({ studentId: student.id, guardId: guard.id, direction: 'IN', outingId: outing.id, passType: 'Outing' });
+  await DelayNotice.create({ studentId: student.id, outingId: outing.id, reason: 'Traffic' });
+  await SOSAlert.create({ studentId: student.id, type: 'other' });
+  await User.setPhoto(student.id, 'data:image/png;base64,iVBORw0KGgo=');
+  await CloseContact.create({ userId: student.id, slot: 1, name: 'Friend', mobileNumber: '9876543210', roomNumber: '1' });
+  await WebauthnCredential.create({ userId: student.id, credentialID: 'sdel-cred' });
+  await PushSubscription.create({ userId: student.id, endpoint: 'https://push.invalid/sdel', p256dh: 'x', auth: 'y' });
+  await EmailOtp.create({ email: identity.email, otpHash: 'x', expiresAt: new Date(Date.now() + HOUR) });
+  const otherLeave = await makePastLeave(other.id, 'Out');
+
+  const res = await remove(student.id);
+  assert.equal(res.statusCode, 200, res.body?.message);
+
+  assert.equal(await User.findByPk(student.id), null);
+  for (const Model of [ScanLog, DelayNotice, SOSAlert, OutingRequest, LeaveApplication]) {
+    assert.equal(await Model.count({ where: { studentId: student.id } }), 0, Model.name);
+  }
+  for (const Model of [UserPhoto, CloseContact, WebauthnCredential, PushSubscription]) {
+    assert.equal(await Model.count({ where: { userId: student.id } }), 0, Model.name);
+  }
+  assert.equal(await EmailOtp.count({ where: { email: identity.email } }), 0);
+
+  // Nobody else is touched.
+  assert.ok(await User.findByPk(guard.id));
+  assert.ok(await User.findByPk(other.id));
+  assert.ok(await LeaveApplication.findByPk(otherLeave.id));
+
+  const again = await makeStudentFixture(identity);
+  assert.notEqual(again.id, student.id);
+  assert.equal((await User.findByPk(again.id)).campusStatus, 'Inside');
+});
+
+maybe('being outside, on leave or overdue never blocks the delete', async () => {
+  const onLeave = await makeStudentFixture({ name: 'SDEL Leave', studentId: 'SDEL-3', campusStatus: 'Outside' });
+  await makePastLeave(onLeave.id, 'Out');
+  const overdue = await makeStudentFixture({ name: 'SDEL Overdue', studentId: 'SDEL-4', campusStatus: 'Overdue' });
+  await makePastOuting(overdue.id, 'Out');
+
+  for (const s of [onLeave, overdue]) {
+    const res = await remove(s.id);
+    assert.equal(res.statusCode, 200, res.body?.message);
+    assert.equal(await User.findByPk(s.id), null);
+  }
+});
+
+maybe('staff and already-deleted ids are 404, not deleted', async () => {
+  const staff = await makeStudentFixture({ name: 'SDEL Staff', role: 'Guard', studentId: 'SDEL-G2', hostelName: null });
+  assert.equal((await remove(staff.id)).statusCode, 404);
+  assert.ok(await User.findByPk(staff.id));
+
+  const student = await makeStudentFixture({ name: 'SDEL Five', studentId: 'SDEL-5' });
+  assert.equal((await remove(student.id)).statusCode, 200);
+  assert.equal((await remove(student.id)).statusCode, 404);
+});
 
 // ---------------------------------------------------------------------------
 
